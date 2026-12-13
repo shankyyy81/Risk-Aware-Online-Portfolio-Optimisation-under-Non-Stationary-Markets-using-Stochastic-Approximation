@@ -1,20 +1,30 @@
-"""Read-only quantitative research dashboard for RAOPA (v1.1).
+"""Read-only research dashboard for the frozen v1 study (v1.1).
 
 Run locally:
     .venv/bin/streamlit run app/dashboard.py
+
+Everything on the test window (2019-2026) is read from frozen files in results/.
+Only the "Development sandbox" page runs new backtests, and it is locked in code to
+dates on or before 2018-12-31.
 """
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
-from plotly.subplots import make_subplots
 import streamlit as st
+from plotly.subplots import make_subplots
 
-from raopa.actions import ACTION_NAMES, ActionEngine
-from raopa.config import DEV_END, DEV_START, WARMUP_END, WARMUP_START
-from raopa.dashboard_data import (
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ui  # noqa: E402
+
+from raopa.actions import ACTION_NAMES, ActionEngine  # noqa: E402
+from raopa.config import DEV_END, DEV_START, WARMUP_END, WARMUP_START  # noqa: E402
+from raopa.dashboard_data import (  # noqa: E402
     STRATEGY_ORDER,
     compute_action_shares,
     load_context_features,
@@ -22,771 +32,551 @@ from raopa.dashboard_data import (
     load_frozen_artifacts,
     run_dev_only_experiment,
 )
-from raopa.data import load_snapshot
-from raopa.features import ContextEngine
+from raopa.data import load_snapshot  # noqa: E402
+from raopa.features import ContextEngine  # noqa: E402
 
-# Restrained editorial color palette (colorblind-considerate, zero neon)
-PALETTE = {
-    "Contextual_Risk": "#1E3A5F",
-    "Contextual_NoRisk": "#2F6F4E",
-    "Contextual_Risk_Gamma1": "#5B7C99",
-    "Bandit_Ridge_Risk": "#9CA3AF",
-    "LinUCB_Risk": "#B45309",
-    "Hedge": "#7C3AED",
-    "Intercept_Ridge": "#A1A1AA",
-    "EW": "#18181B",
-    "MV": "#0F766E",
-    "MOM": "#991B1B",
-    "CASH": "#71717A",
+WINDOWS = {
+    "Test 2019–2026": "test",
+    "Development 2008–2018": "dev",
+    "Full 2008–2026": "all",
 }
 
-ACTION_COLORS = {
-    "EW": "#18181B",
-    "MV": "#0F766E",
-    "MOM": "#991B1B",
-    "CASH": "#A1A1AA",
-}
-
-SPLIT_LABELS = {
-    "Locked Test (2019–2026)": "test",
-    "Development (2008–2018)": "dev",
-    "Full Causal Run (2008–2026)": "all",
+COMPARISON_LABELS = {
+    "H1_vs_Hedge": "H1 · Contextual vs Hedge",
+    "H1_vs_Intercept": "H1 · Contextual vs intercept-only",
+    "H2_Risk_vs_NoRisk": "H2 · With vs without CVaR control",
+    "H3_Discount_vs_Gamma1": "H3 · γ = 0.999 vs γ = 1",
+    "H4_FullInfo_vs_Bandit": "H4 · Full information vs bandit",
+    "H4_FullInfo_vs_LinUCB": "H4 · Full information vs LinUCB",
+    "Main_vs_EW": "Main method vs equal weight",
+    "Main_vs_MV": "Main method vs minimum variance",
+    "Main_vs_MOM": "Main method vs momentum",
 }
 
 
-def _style_fig(fig: go.Figure, height: int = 380, y_title: str = "") -> go.Figure:
-    fig.update_layout(
-        template="plotly_white",
-        height=height,
-        margin=dict(l=48, r=20, t=36, b=36),
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(0,0,0,0)",
-        font=dict(family="Inter, -apple-system, BlinkMacSystemFont, sans-serif", size=12, color="#18181B"),
-        legend=dict(
-            orientation="h",
-            yanchor="bottom",
-            y=1.02,
-            xanchor="left",
-            x=0,
-            bgcolor="rgba(0,0,0,0)",
-            font=dict(size=11),
-        ),
-        hovermode="x unified",
-    )
-    fig.update_xaxes(showgrid=True, gridcolor="#ECECEE", zeroline=False, linecolor="#D4D4D8")
-    fig.update_yaxes(
-        title_text=y_title,
-        showgrid=True,
-        gridcolor="#ECECEE",
-        zeroline=True,
-        zerolinecolor="#D4D4D8",
-        linecolor="#D4D4D8",
-    )
-    return fig
+# ---------------------------------------------------------------- formatting
+def pct(value: float, digits: int = 2, signed: bool = False) -> str:
+    if value is None or pd.isna(value):
+        return "—"
+    v = float(value) * 100.0
+    if abs(v) < 0.5 * 10 ** (-digits):
+        v = 0.0
+    return f"{v:+.{digits}f}%" if signed else f"{v:.{digits}f}%"
 
 
+def pp(value: float) -> str:
+    """Difference of two percentages, in percentage points."""
+    return f"{float(value) * 100.0:+.2f} pp"
+
+
+# ---------------------------------------------------------------- cached loaders
 @st.cache_data(show_spinner=False)
-def _get_artifacts() -> dict:
+def get_artifacts() -> dict:
     return load_frozen_artifacts()
 
 
 @st.cache_data(show_spinner=False)
-def _get_daily(strategy: str, split: str) -> pd.DataFrame:
+def get_daily(strategy: str, split: str) -> pd.DataFrame:
     return load_daily_strategy(strategy, split=split)
 
 
 @st.cache_data(show_spinner=False)
-def _get_context(split: str) -> pd.DataFrame:
+def get_context(split: str) -> pd.DataFrame:
     return load_context_features(split=split)
 
 
-@st.cache_resource(show_spinner="Precomputing causal dev actions (2008–2018)...")
-def _get_dev_engines():
+@st.cache_resource(show_spinner="Preparing development-period inputs…")
+def get_dev_engines():
     prices, returns, _ = load_snapshot(verify_hash=True)
     action_engine = ActionEngine(returns, cache=True)
-    context_engine = ContextEngine(
-        returns, prices=prices, warmup_start=WARMUP_START, warmup_end=WARMUP_END
-    )
-    dev_pos = np.flatnonzero(
-        (returns.index >= pd.Timestamp(DEV_START)) & (returns.index <= pd.Timestamp(DEV_END))
-    )
+    context_engine = ContextEngine(returns, prices=prices, warmup_start=WARMUP_START, warmup_end=WARMUP_END)
+    dev_pos = np.flatnonzero((returns.index >= pd.Timestamp(DEV_START)) & (returns.index <= pd.Timestamp(DEV_END)))
     for pos in dev_pos:
         action_engine.get_action_weights(int(pos))
         context_engine.get_context(int(pos))
     return returns, action_engine, context_engine
 
 
-def _format_metrics_table(df: pd.DataFrame) -> pd.DataFrame:
-    out = df.copy()
-    order_map = {name: i for i, name in enumerate(STRATEGY_ORDER)}
-    out["_ord"] = out["strategy"].map(lambda s: order_map.get(s, 99))
-    out = out.sort_values("_ord").drop(columns=["_ord"])
-    return pd.DataFrame(
-        {
-            "Strategy": out["strategy"],
-            "Ann. Return": out["ann_return"].map(lambda v: f"{v*100:+.2f}%"),
-            "Ann. Vol": out["ann_vol"].map(lambda v: f"{v*100:.2f}%"),
-            "Sharpe": out["sharpe"].map(lambda v: f"{v:.3f}"),
-            "Max DD": out["max_drawdown"].map(lambda v: f"{v*100:.2f}%"),
-            "Daily 95% CVaR": out["cvar_95"].map(lambda v: f"{v*100:.2f}%"),
-            "Ann. Turnover": out["ann_turnover"].map(lambda v: f"{v:.2f}x"),
-            "Exceedance": out["exceedance_rate"].map(
-                lambda v: "—" if pd.isna(v) else f"{v*100:.2f}%"
-            ),
-        }
+# ---------------------------------------------------------------- shared pieces
+def window_picker(key: str, default: str = "Test 2019–2026") -> str:
+    choice = st.radio("Window", list(WINDOWS), index=list(WINDOWS).index(default),
+                      horizontal=True, key=key, label_visibility="collapsed")
+    return WINDOWS[choice]
+
+
+def metrics_table(df: pd.DataFrame) -> None:
+    df = df.set_index("strategy").reindex(list(STRATEGY_ORDER))
+    rows, ids, classes, negs = [], [], [], []
+    for name, r in df.iterrows():
+        rows.append([
+            ui.label(name),
+            pct(r["ann_return"], signed=True),
+            pct(r["ann_vol"]),
+            f"{r['sharpe']:.3f}",
+            pct(r["max_drawdown"]),
+            pct(r["cvar_95"]),
+            f"{r['ann_turnover']:.2f}×",
+            pct(r["exceedance_rate"]),
+        ])
+        ids.append(name)
+        classes.append("hl" if name == "Contextual_Risk" else "hl2" if name == "Contextual_NoRisk" else "")
+        negs.append([r["ann_return"] < 0, False, r["sharpe"] < 0, False, False, False, False])
+    ui.table(
+        ["Strategy", "Return p.a.", "Volatility", "Sharpe", "Max drawdown", "95% CVaR (daily)",
+         "Turnover p.a.", "Days loss > η"],
+        rows, row_ids=ids, row_classes=classes, negative_cells=negs,
     )
 
 
-def render_overview(art: dict) -> None:
-    cfg = art["frozen_config"]
-    meta = art["snapshot_meta"]
-    test_m = art["test_metrics"].set_index("strategy")
+def wealth_chart(series: dict[str, pd.Series], log_axis: bool, height: int = 400,
+                 shade: bool = True) -> go.Figure:
+    fig = go.Figure()
+    # Grey lines first so the coloured ones sit on top.
+    ordered = sorted(series, key=lambda n: ui.color(n) != ui.GREY)
+    labels, all_vals = [], []
+    for name in ordered:
+        s = series[name]
+        accent = ui.color(name) != ui.GREY
+        fig.add_trace(go.Scatter(
+            x=s.index, y=s.values, name=ui.label(name), mode="lines",
+            line=dict(color=ui.color(name), width=2.2 if accent else 1.3),
+            hovertemplate="%{y:.3f}",
+        ))
+        labels.append((ui.label(name), float(s.iloc[-1]), ui.color(name) if accent else ui.MUTED))
+        all_vals.append(s.values)
+    vals = np.concatenate(all_vals)
+    span = (np.log10(vals.max()) - np.log10(vals.min())) if log_axis else (vals.max() - vals.min())
+    x_min = min(s.index.min() for s in series.values())
+    x_max = max(s.index.max() for s in series.values())
+    ui.add_end_labels(fig, labels, x_max, max(span, 1e-6), log_axis=log_axis)
+    if shade:
+        ui.shade_years(fig, x_min, x_max)
+    ui.style(fig, height=height, right_margin=170)
+    fig.add_hline(y=1.0, line_color=ui.INK, line_width=0.8)
+    if log_axis:
+        fig.update_yaxes(type="log")
+    return fig
 
-    st.header("Overview")
-    st.markdown(
-        "Can contextual online learning with stochastic-approximation CVaR control improve the "
-        "trade-off between net return, tail risk, and turnover when allocating daily among four "
-        "long-only portfolios (`EW`, `MV`, `MOM`, `CASH`) across 10 liquid ETFs and 3-month US T-bills?"
+
+# ---------------------------------------------------------------- pages
+def page_summary(art: dict) -> None:
+    cfg, meta = art["frozen_config"], art["snapshot_meta"]
+    test = art["test_metrics"].set_index("strategy")
+    boot = art["bootstrap"].query("split == 'test'").set_index("comparison")
+
+    ui.page_title(
+        "Research summary",
+        "Does market context plus online CVaR control buy a better trade-off?",
+        "Each day the model picks one of four long-only portfolios — equal weight, minimum "
+        "variance, momentum or T-bills — across ten ETFs. Settings were tuned on 2008–2018. "
+        "The 2019–2026 test window was then run once with those settings frozen.",
     )
 
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Locked Test Period", "2019–2026", "Run once, frozen")
-    c2.metric("Dev Configs Tried", f"{cfg['n_configs_tried']}", "2008–2018 only")
-    c3.metric(
-        "Contextual_NoRisk Sharpe",
-        f"{test_m.loc['Contextual_NoRisk', 'sharpe']:.3f}",
-        f"CVaR {test_m.loc['Contextual_NoRisk', 'cvar_95']*100:.2f}%",
-    )
-    c4.metric(
-        "Contextual_Risk CVaR",
-        f"{test_m.loc['Contextual_Risk', 'cvar_95']*100:.2f}%",
-        f"Budget {cfg['budget']*100:.1f}% | Sharpe {test_m.loc['Contextual_Risk', 'sharpe']:.3f}",
-    )
+    main, nr, ew = test.loc["Contextual_Risk"], test.loc["Contextual_NoRisk"], test.loc["EW"]
+    ui.key_figures([
+        ("Test Sharpe, contextual + CVaR", f"{main['sharpe']:.3f}", f"{nr['sharpe']:.3f} without CVaR control"),
+        ("Test 95% CVaR, contextual + CVaR", pct(main["cvar_95"]), f"{pct(nr['cvar_95'])} without · budget {pct(cfg['budget'], 1)}"),
+        ("Test Sharpe, equal weight", f"{ew['sharpe']:.3f}", "the simplest benchmark"),
+        ("Configurations tried", f"{cfg['n_configs_tried']}", "all on development data"),
+    ])
 
-    st.subheader("Hypothesis Verdicts (Locked Test, 2019–2026)")
-    verdicts = pd.DataFrame(
-        [
-            {
-                "Hypothesis": "H1 — Market context",
-                "Verdict": "Inconclusive",
-                "Evidence (Locked Test)": (
-                    "Contextual_NoRisk achieved the highest test Sharpe (0.604 vs 0.508 Hedge) "
-                    "and lower CVaR (-0.51%, p < 0.001) with 6x lower turnover, but the Sharpe "
-                    "difference (+0.096, 95% CI [-0.18, +0.37]) is not statistically significant."
-                ),
-            },
-            {
-                "Hypothesis": "H2 — Online CVaR control",
-                "Verdict": "Confirmed (tail risk) / Rejected (Sharpe)",
-                "Evidence (Locked Test)": (
-                    "Halved daily 95% CVaR from 1.66% to 0.84% (p < 0.001) with 5.08% exceedance, "
-                    "but Sharpe fell to 0.029 because 66.4% allocation to bond-heavy MV suffered "
-                    "during the 2022 rate-hike sell-off (-18.5%)."
-                ),
-            },
-            {
-                "Hypothesis": "H3 — Discounting old data",
-                "Verdict": "Rejected",
-                "Evidence (Locked Test)": (
-                    "Dev tuning selected gamma = 0.999 (minimal forgetting); test Sharpe (0.029) "
-                    "and CVaR (0.84%) were indistinguishable from gamma = 1.0 (0.081, p = 0.753)."
-                ),
-            },
-            {
-                "Hypothesis": "H4 — Full info vs. bandit",
-                "Verdict": "Mechanistically supported",
-                "Evidence (Locked Test)": (
-                    "Greedy bandit ridge locked into 100% CASH due to switching-cost inertia; "
-                    "LinUCB escaped CASH but doubled turnover (3.66x/yr) and scored -0.372 Sharpe "
-                    "(vs +0.029 full-info, p = 0.274)."
-                ),
-            },
-        ]
-    )
-    st.dataframe(verdicts, use_container_width=True, hide_index=True)
+    def stat(comp: str) -> str:
+        b = boot.loc[comp]
+        return (f"ΔSharpe {b['sharpe_diff']:+.3f} [{b['sharpe_ci_lo']:+.3f}, {b['sharpe_ci_hi']:+.3f}]  ·  "
+                f"ΔCVaR {pp(b['cvar_diff'])} [{pp(b['cvar_ci_lo'])}, {pp(b['cvar_ci_hi'])}]")
 
-    st.caption(
-        "Methodological note: Choosing 10 ETFs known to survive in 2026 introduces selection/survivorship "
-        "bias. The CVaR penalty in the decision rule is a heuristic with no convergence or feasibility guarantee."
-    )
+    ui.section("Findings on the test window")
+    ui.findings([
+        dict(h="H1", title="Market context helps", verdict="Inconclusive", verdict_color=ui.OCHRE,
+             text=("The contextual model had the best test Sharpe and lower tail loss than Hedge, "
+                   "with far less turnover. The Sharpe interval still spans zero."),
+             stat="Contextual vs Hedge · " + stat("H1_vs_Hedge")),
+        dict(h="H2", title="CVaR control cuts tail loss", verdict="Tail risk: yes · Sharpe: no",
+             verdict_color=ui.OCHRE,
+             text=("Daily CVaR roughly halved and the VaR tracker was exceeded on about 5% of days. "
+                   "But the controller sat mostly in minimum variance and T-bills, and lost money "
+                   "in 2022 when bonds and stocks fell together."),
+             stat="With vs without control · " + stat("H2_Risk_vs_NoRisk")),
+        dict(h="H3", title="Discounting old data helps", verdict="Not supported", verdict_color=ui.RED,
+             text=("Development tuning chose γ = 0.999, which forgets very slowly. On the test "
+                   "window it was indistinguishable from γ = 1."),
+             stat="γ = 0.999 vs γ = 1 · " + stat("H3_Discount_vs_Gamma1")),
+        dict(h="H4", title="Full information beats bandit feedback", verdict="Inconclusive",
+             verdict_color=ui.OCHRE,
+             text=("The greedy bandit never left T-bills because switching cost outweighed its zero "
+                   "starting estimates. LinUCB explored, but traded about twice as much and scored a "
+                   "lower Sharpe. Neither gap is statistically clear."),
+             stat="Full info vs LinUCB · " + stat("H4_FullInfo_vs_LinUCB")),
+    ])
+    ui.small_note("Brackets are 95% paired block-bootstrap intervals (2,000 resamples, 21-day blocks). "
+                  "pp = percentage points.")
 
-    col_a, col_b = st.columns(2)
-    with col_a:
-        with st.expander("Frozen Hyperparameters (tuned on 2008–2018 dev only)"):
-            st.json(cfg)
-    with col_b:
-        with st.expander("Frozen Data Snapshot Provenance"):
-            st.json(meta)
+    ui.section("Read with care")
+    ui.caveats([
+        "The ten ETFs were chosen knowing they still exist in 2026. That is survivorship and selection bias.",
+        "The CVaR penalty is a heuristic. Nothing guarantees the budget is met or that η, C and λ converge.",
+        "A 252-day window holds only about 12.6 days in the 5% tail, so each CVaR estimate is noisy.",
+        "No Sharpe difference on the test window has a 95% interval that excludes zero.",
+    ])
+
+    ui.section("Provenance")
+    c1, c2 = st.columns(2, gap="large")
+    with c1:
+        ui.table(["Data snapshot", ""], [
+            ["Retrieved (UTC)", meta["retrieved_at_utc"][:19].replace("T", " ")],
+            ["Price range", f"{meta['actual_price_start']} → {meta['actual_price_end']}"],
+            ["Trading days", f"{meta['n_price_days']:,}"],
+            ["T-bill series", f"FRED {meta['fred_series']}"],
+            ["prices.csv SHA-256", meta["sha256"]["prices.csv"][:16] + "…"],
+            ["tbill.csv SHA-256", meta["sha256"]["tbill.csv"][:16] + "…"],
+        ])
+    with c2:
+        ui.table(["Frozen setting", "Value"], [
+            ["Discount γ", f"{cfg['gamma']}"],
+            ["Ridge penalty μ", f"{cfg['mu']:g}"],
+            ["Turnover penalty κ", f"{cfg['kappa']:g}"],
+            ["CVaR budget B", pct(cfg["budget"], 1)],
+            ["Step sizes β_C, β_η, ρ", f"{cfg['beta_c']:g}, {cfg['beta_eta']:g}, {cfg['rho']:g}"],
+            ["λ_max", f"{cfg['lambda_max']:g}"],
+            ["Hedge η · LinUCB α", f"{cfg['hedge_eta']:g} · {cfg['ucb_alpha']:g}"],
+            ["Initial η₀, C₀ (warm-up EW)", f"{pct(cfg['eta_init_warmup_ew'], 3)}, {pct(cfg['c_init_warmup_ew'], 3)}"],
+        ])
 
 
-def render_performance(art: dict) -> None:
-    st.header("Performance")
-    c_split, c_strats = st.columns([1, 2])
-    split_label = c_split.selectbox("Evaluation window", list(SPLIT_LABELS.keys()), index=0)
-    split = SPLIT_LABELS[split_label]
+def page_performance(art: dict) -> None:
+    ui.page_title("Performance", "Net wealth and drawdowns after 5 bp trading costs")
+    c1, c2, c3 = st.columns([1.3, 2.4, 0.7])
+    with c1:
+        split = window_picker("perf_window")
+    with c2:
+        selected = st.multiselect(
+            "Strategies", list(STRATEGY_ORDER),
+            default=["Contextual_Risk", "Contextual_NoRisk", "EW", "MV", "Hedge"],
+            format_func=ui.label, label_visibility="collapsed",
+        )
+    with c3:
+        log_axis = st.toggle("Log scale", value=False)
 
-    default_strats = ["Contextual_Risk", "Contextual_NoRisk", "EW", "MV", "Hedge"]
-    selected = c_strats.multiselect(
-        "Strategies to plot",
-        list(STRATEGY_ORDER),
-        default=default_strats,
-    )
+    if not selected:
+        ui.reading_note("Pick at least one strategy.")
+        return
 
-    if selected:
-        fig_w = go.Figure()
-        fig_dd = go.Figure()
-        for name in selected:
-            df = _get_daily(name, split)
-            color = PALETTE.get(name, "#3F3F46")
-            width = 2.4 if name in {"Contextual_Risk", "Contextual_NoRisk"} else 1.5
-            fig_w.add_trace(
-                go.Scatter(
-                    x=df.index,
-                    y=df["wealth_rebased"],
-                    name=name,
-                    mode="lines",
-                    line=dict(color=color, width=width),
-                )
-            )
-            fig_dd.add_trace(
-                go.Scatter(
-                    x=df.index,
-                    y=df["drawdown"] * 100.0,
-                    name=name,
-                    mode="lines",
-                    line=dict(color=color, width=width),
-                )
-            )
+    data = {n: get_daily(n, split) for n in selected}
+    ui.reading_note("Wealth starts at 1.00 at the beginning of the chosen window. "
+                    "Shaded bands are the two stress years examined in the study.")
+    ui.show(wealth_chart({n: d["wealth_rebased"] for n, d in data.items()}, log_axis))
 
-        if split == "all":
-            for fig in (fig_w, fig_dd):
-                fig.add_vline(
-                    x="2019-01-01",
-                    line_dash="dot",
-                    line_color="#71717A",
-                    annotation_text="Locked test start",
-                    annotation_position="top right",
-                )
+    ui.section("Drawdown from previous peak")
+    fig_dd = go.Figure()
+    for name in sorted(data, key=lambda n: ui.color(n) != ui.GREY):
+        d = data[name]
+        accent = ui.color(name) != ui.GREY
+        fig_dd.add_trace(go.Scatter(x=d.index, y=d["drawdown"], name=ui.label(name), mode="lines",
+                                    line=dict(color=ui.color(name), width=1.8 if accent else 1.1),
+                                    hovertemplate="%{y:.1%}"))
+    ui.style(fig_dd, height=230, y_format=".0%", right_margin=170)
+    ui.show(fig_dd)
 
-        st.subheader("Rebased Cumulative Wealth (start = 1.00)")
-        st.plotly_chart(_style_fig(fig_w, height=380, y_title="Wealth"), use_container_width=True)
-
-        st.subheader("Drawdown (%)")
-        st.plotly_chart(_style_fig(fig_dd, height=280, y_title="Drawdown (%)"), use_container_width=True)
-
-    st.subheader("Summary Metrics (5 bps ETF cost)")
+    ui.section("Summary statistics")
     if split == "dev":
-        st.dataframe(_format_metrics_table(art["dev_metrics"]), use_container_width=True, hide_index=True)
-    elif split == "test":
-        st.dataframe(_format_metrics_table(art["test_metrics"]), use_container_width=True, hide_index=True)
+        metrics_table(art["dev_metrics"])
     else:
-        tab_t, tab_d = st.tabs(["Locked Test (2019–2026)", "Development (2008–2018)"])
-        with tab_t:
-            st.dataframe(_format_metrics_table(art["test_metrics"]), use_container_width=True, hide_index=True)
-        with tab_d:
-            st.dataframe(_format_metrics_table(art["dev_metrics"]), use_container_width=True, hide_index=True)
+        metrics_table(art["test_metrics"])
+        if split == "all":
+            ui.small_note("Statistics shown are for the test window. Choose the development window to see 2008–2018.")
+    ui.small_note("Sharpe is annualised over T-bills. CVaR is the mean of the worst 5% of daily net losses. "
+                  "'Days loss > η' applies only to strategies that run the online risk tracker.")
 
 
-def render_risk_control(art: dict) -> None:
-    st.header("Online SA CVaR Risk Control")
+def page_risk(art: dict) -> None:
     cfg = art["frozen_config"]
-    budget_pct = cfg["budget"] * 100.0
+    ui.page_title("Risk control", "Does the online tracker follow realised tail risk?")
+    c1, c2 = st.columns([1.4, 1])
+    with c1:
+        split = window_picker("risk_window")
+    with c2:
+        name = st.selectbox("Strategy", ["Contextual_Risk", "Contextual_Risk_Gamma1", "LinUCB_Risk", "Bandit_Ridge_Risk"],
+                            format_func=ui.label, label_visibility="collapsed")
+    df = get_daily(name, split)
+    valid = df[["sa_cvar", "rolling_cvar_252", "sa_lambda"]].dropna()
 
-    c1, c2 = st.columns(2)
-    strat_name = c1.selectbox(
-        "Risk-controlled strategy",
-        ["Contextual_Risk", "Contextual_Risk_Gamma1", "LinUCB_Risk", "Bandit_Ridge_Risk"],
-        index=0,
-    )
-    split_label = c2.selectbox(
-        "Window",
-        ["Locked Test (2019–2026)", "Development (2008–2018)", "Full Causal Run (2008–2026)"],
-        index=0,
-    )
-    split = SPLIT_LABELS[split_label]
-    df = _get_daily(strat_name, split)
+    exc = float(df["sa_exceeded"].dropna().mean())
+    corr = float(valid["sa_cvar"].corr(valid["rolling_cvar_252"])) if len(valid) > 2 else float("nan")
+    mae = float((valid["sa_cvar"] - valid["rolling_cvar_252"]).abs().mean()) if len(valid) else float("nan")
+    ui.key_figures([
+        ("Days with loss above η", pct(exc), "about 5.00% if η tracks the 95% VaR"),
+        ("Correlation, C vs 252-day CVaR", f"{corr:.2f}" if np.isfinite(corr) else "—", "on days where both exist"),
+        ("Mean gap, C vs 252-day CVaR", pct(mae), "mean absolute difference"),
+        ("Days with λ > 0", pct(float((df["sa_lambda"].dropna() > 0).mean()), 1), "risk penalty switched on"),
+    ])
 
-    valid = df[["sa_cvar", "rolling_cvar_252", "sa_eta", "sa_lambda", "sa_exceeded"]].dropna()
-    corr = float(valid["sa_cvar"].corr(valid["rolling_cvar_252"])) if len(valid) > 2 else np.nan
-    mae = float(np.mean(np.abs(valid["sa_cvar"] - valid["rolling_cvar_252"]))) * 100.0 if len(valid) else np.nan
-    exc_rate = float(df["sa_exceeded"].dropna().mean()) * 100.0
-    pos_lam = float((df["sa_lambda"].dropna() > 0).mean()) * 100.0
+    ui.reading_note("C is the stochastic-approximation CVaR estimate built from the strategy's own losses. "
+                    "The dashed line is the plain 252-day empirical CVaR, used only as a check. "
+                    "Red ticks along the bottom mark days when the loss exceeded η.")
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=df.index, y=df["rolling_cvar_252"], name="252-day empirical CVaR",
+                             line=dict(color=ui.TEAL, width=1.3, dash="dash"), hovertemplate="%{y:.2%}"))
+    fig.add_trace(go.Scatter(x=df.index, y=df["sa_eta"], name="η (VaR tracker)",
+                             line=dict(color=ui.GREY, width=1.2), hovertemplate="%{y:.2%}"))
+    fig.add_trace(go.Scatter(x=df.index, y=df["sa_cvar"], name="C (CVaR tracker)",
+                             line=dict(color=ui.NAVY, width=2.0), hovertemplate="%{y:.2%}"))
+    hits = df.loc[df["sa_exceeded"] == 1.0]
+    fig.add_trace(go.Scatter(x=hits.index, y=np.zeros(len(hits)), name="Loss > η", mode="markers",
+                             marker=dict(symbol="line-ns-open", size=9, color=ui.RED, line=dict(width=1)),
+                             hoverinfo="skip"))
+    fig.add_hline(y=cfg["budget"], line_color=ui.RED, line_dash="dot", line_width=1,
+                  annotation_text=f"budget B = {pct(cfg['budget'], 1)}", annotation_position="top right",
+                  annotation_font=dict(size=10, color=ui.RED))
+    ui.style(fig, height=380, y_format=".1%", legend=True)
+    fig.update_yaxes(rangemode="tozero")
+    ui.show(fig)
 
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Exceedance Rate", f"{exc_rate:.2f}%", "Target: 5.00%")
-    m2.metric("SA vs 252d Rolling Corr", f"{corr:.3f}" if np.isfinite(corr) else "—")
-    m3.metric("SA vs 252d Rolling MAE", f"{mae:.2f}%" if np.isfinite(mae) else "—")
-    m4.metric("Days with lambda > 0", f"{pos_lam:.1f}%")
-
-    fig = make_subplots(
-        rows=2,
-        cols=1,
-        shared_xaxes=True,
-        vertical_spacing=0.08,
-        row_heights=[0.65, 0.35],
-        subplot_titles=("Daily 95% CVaR & VaR Tracking (%)", "Risk Multiplier lambda_t"),
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=df.index,
-            y=df["sa_cvar"] * 100.0,
-            name="SA CVaR (C_t)",
-            line=dict(color="#1E3A5F", width=2.0),
-        ),
-        row=1,
-        col=1,
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=df.index,
-            y=df["rolling_cvar_252"] * 100.0,
-            name="252d Rolling CVaR",
-            line=dict(color="#0F766E", width=1.6, dash="dash"),
-        ),
-        row=1,
-        col=1,
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=df.index,
-            y=df["sa_eta"] * 100.0,
-            name="SA VaR (eta_t)",
-            line=dict(color="#71717A", width=1.2),
-        ),
-        row=1,
-        col=1,
-    )
-    fig.add_hline(
-        y=budget_pct,
-        line_dash="dot",
-        line_color="#991B1B",
-        annotation_text=f"Budget B = {budget_pct:.1f}%",
-        row=1,
-        col=1,
-    )
-
-    exc_days = df.loc[df["sa_exceeded"] == 1.0]
-    fig.add_trace(
-        go.Scatter(
-            x=exc_days.index,
-            y=exc_days["net_loss"] * 100.0,
-            name="Realised exceedance (L_t > eta_{t-1})",
-            mode="markers",
-            marker=dict(color="#991B1B", size=4, opacity=0.55),
-        ),
-        row=1,
-        col=1,
-    )
-
-    fig.add_trace(
-        go.Scatter(
-            x=df.index,
-            y=df["sa_lambda"],
-            name="lambda_t",
-            line=dict(color="#B45309", width=1.8),
-            fill="tozeroy",
-            fillcolor="rgba(180, 83, 9, 0.12)",
-        ),
-        row=2,
-        col=1,
-    )
-
-    _style_fig(fig, height=560)
-    fig.update_yaxes(title_text="Daily loss (%)", row=1, col=1)
-    fig.update_yaxes(title_text="lambda", row=2, col=1)
-    st.plotly_chart(fig, use_container_width=True)
+    ui.section("Risk multiplier λ")
+    ui.reading_note(f"λ rises while C is above the budget and falls when it is below, clipped to [0, {cfg['lambda_max']:g}].")
+    fig_l = go.Figure(go.Scatter(x=df.index, y=df["sa_lambda"], mode="lines", line=dict(color=ui.NAVY, width=1.4),
+                                 fill="tozeroy", fillcolor="rgba(31,58,95,0.10)", hovertemplate="%{y:.2f}"))
+    ui.style(fig_l, height=200)
+    fig_l.update_yaxes(range=[0, cfg["lambda_max"] * 1.05])
+    ui.show(fig_l)
 
 
-def render_decisions(art: dict) -> None:
-    st.header("Decisions & Market Context")
-    c1, c2 = st.columns(2)
-    strat_name = c1.selectbox(
-        "Strategy",
-        ["Contextual_Risk", "Contextual_NoRisk", "Contextual_Risk_Gamma1", "LinUCB_Risk", "Hedge"],
-        index=0,
-    )
-    split_label = c2.selectbox(
-        "Window",
-        ["Locked Test (2019–2026)", "Development (2008–2018)", "Full Causal Run (2008–2026)"],
-        index=0,
-    )
-    split = SPLIT_LABELS[split_label]
-
-    df = _get_daily(strat_name, split)
-    ctx = _get_context(split)
+def page_decisions(art: dict) -> None:
+    ui.page_title("Decisions", "What the model held, and the market context it saw")
+    c1, c2 = st.columns([1.4, 1])
+    with c1:
+        split = window_picker("dec_window")
+    with c2:
+        name = st.selectbox("Strategy", ["Contextual_Risk", "Contextual_NoRisk", "Contextual_Risk_Gamma1",
+                                         "LinUCB_Risk", "Bandit_Ridge_Risk", "Intercept_Ridge"],
+                            format_func=ui.label, label_visibility="collapsed")
+    df, ctx = get_daily(name, split), get_context(split)
     shares = compute_action_shares(df)
+    ui.key_figures([(f"Days in {ui.label(a).lower()}", pct(shares[a], 1), a) for a in ACTION_NAMES])
 
-    cols = st.columns(4)
-    for idx, action_name in enumerate(ACTION_NAMES):
-        cols[idx].metric(f"{action_name} Share", f"{shares[action_name]*100:.1f}%")
+    ui.reading_note("Share of the last 63 trading days spent in each portfolio.")
+    onehot = pd.DataFrame({a: (df["decided_action"] == i).astype(float) for i, a in enumerate(ACTION_NAMES)},
+                          index=df.index)
+    rolling = onehot.rolling(63, min_periods=1).mean()
+    fig = go.Figure()
+    for a in ACTION_NAMES:
+        fig.add_trace(go.Scatter(x=rolling.index, y=rolling[a], name=ui.label(a), mode="lines", stackgroup="one",
+                                 line=dict(width=0), fillcolor=ui.ACTION_COLORS[a], hovertemplate="%{y:.0%}"))
+    ui.style(fig, height=280, y_format=".0%", legend=True)
+    fig.update_yaxes(range=[0, 1])
+    ui.show(fig)
 
-    # Action timeline
-    fig_act = go.Figure()
-    for action_idx, action_name in enumerate(ACTION_NAMES):
-        sub = df.loc[df["decided_action"] == action_idx]
-        fig_act.add_trace(
-            go.Scatter(
-                x=sub.index,
-                y=[action_name] * len(sub),
-                mode="markers",
-                name=action_name,
-                marker=dict(color=ACTION_COLORS[action_name], size=5, symbol="square"),
-            )
-        )
-    st.subheader("Daily Chosen Action")
-    _style_fig(fig_act, height=240, y_title="Action")
-    fig_act.update_yaxes(categoryorder="array", categoryarray=list(reversed(ACTION_NAMES)))
-    st.plotly_chart(fig_act, use_container_width=True)
-
-    # Context features
-    st.subheader("Standardized Market Context Features (warm-up z-scores)")
-    feat_labels = {
-        "spy_ret_21d": "SPY 21d Return (z)",
-        "spy_vol_21d": "SPY 21d Volatility (z)",
-        "avg_corr_63d": "Avg 63d ETF Correlation (z)",
-        "spy_dd_252d": "SPY 252d Drawdown (z)",
-    }
-    feat_colors = ["#1E3A5F", "#991B1B", "#B45309", "#0F766E"]
-    fig_ctx = go.Figure()
-    for (col_name, label), color in zip(feat_labels.items(), feat_colors):
-        fig_ctx.add_trace(
-            go.Scatter(
-                x=ctx.index,
-                y=ctx[col_name],
-                name=label,
-                line=dict(color=color, width=1.4),
-            )
-        )
-    st.plotly_chart(_style_fig(fig_ctx, height=340, y_title="z-score"), use_container_width=True)
+    ui.section("Context features (z-scores against the 2005–2007 warm-up)")
+    titles = {"spy_ret_21d": "SPY 21-day return", "spy_vol_21d": "SPY 21-day volatility",
+              "avg_corr_63d": "Average 63-day correlation across the ten ETFs",
+              "spy_dd_252d": "SPY drawdown from its 252-day high"}
+    figc = make_subplots(rows=4, cols=1, shared_xaxes=True, vertical_spacing=0.07, subplot_titles=list(titles.values()))
+    for i, col in enumerate(titles, start=1):
+        figc.add_trace(go.Scatter(x=ctx.index, y=ctx[col], mode="lines", line=dict(color=ui.INK, width=1),
+                                  name=titles[col], hovertemplate="%{y:.2f}"), row=i, col=1)
+        figc.add_hline(y=0, line_color=ui.GREY, line_width=0.8, row=i, col=1)
+    ui.style(figc, height=520)
+    for ann in figc.layout.annotations:
+        ann.update(x=0, xanchor="left", font=dict(size=11, color=ui.MUTED))
+    ui.show(figc)
 
 
-def render_hypothesis_tests(art: dict) -> None:
-    st.header("Paired Block Bootstrap Tests")
-    st.caption(
-        "Circular paired block bootstrap (2,000 resamples, 21-trading-day blocks). "
-        "Positive delta Sharpe favors A; negative delta CVaR favors A (lower tail loss)."
-    )
+def page_tests(art: dict) -> None:
+    ui.page_title("Hypothesis tests", "Paired differences with bootstrap intervals",
+                  "Each row compares strategy A with strategy B on the same days. A filled dot means "
+                  "the 95% interval excludes zero; a hollow dot means it does not.")
+    split = WINDOWS[st.radio("Window", ["Test 2019–2026", "Development 2008–2018"], horizontal=True,
+                             label_visibility="collapsed", key="tests_window")]
+    boot = art["bootstrap"].query("split == @split").copy()
+    boot["label"] = boot["comparison"].map(COMPARISON_LABELS)
 
-    split_choice = st.radio(
-        "Evaluation split",
-        ["Locked Test (2019–2026)", "Development (2008–2018)"],
-        horizontal=True,
-    )
-    split_key = "test" if "Test" in split_choice else "dev"
-    boot = art["bootstrap"].loc[art["bootstrap"]["split"] == split_key].copy()
-    boot["label"] = boot["comparison"] + " (" + boot["A"] + " vs " + boot["B"] + ")"
+    fig = make_subplots(rows=1, cols=2, shared_yaxes=True, horizontal_spacing=0.06,
+                        subplot_titles=("Δ Sharpe (A − B)", "Δ daily 95% CVaR, pp (A − B)"))
+    for col, (mid, lo, hi, scale, c) in enumerate([
+        ("sharpe_diff", "sharpe_ci_lo", "sharpe_ci_hi", 1.0, ui.NAVY),
+        ("cvar_diff", "cvar_ci_lo", "cvar_ci_hi", 100.0, ui.TEAL),
+    ], start=1):
+        sig = (boot[lo] > 0) | (boot[hi] < 0)
+        fig.add_trace(go.Scatter(
+            x=boot[mid] * scale, y=boot["label"], mode="markers",
+            marker=dict(size=9, color=c, symbol=np.where(sig, "circle", "circle-open"), line=dict(width=1.5, color=c)),
+            error_x=dict(type="data", symmetric=False, array=(boot[hi] - boot[mid]) * scale,
+                         arrayminus=(boot[mid] - boot[lo]) * scale, color=c, thickness=1.3, width=0),
+            hovertemplate="%{x:+.3f}<extra></extra>",
+        ), row=1, col=col)
+        fig.add_vline(x=0, line_color=ui.INK, line_width=0.8, row=1, col=col)
+    ui.style(fig, height=60 + 38 * len(boot))
+    fig.update_yaxes(autorange="reversed", showgrid=False)
+    fig.update_xaxes(showgrid=True, gridcolor=ui.RULE)
+    for ann in fig.layout.annotations:
+        ann.update(font=dict(size=11, color=ui.MUTED))
+    fig.update_layout(hovermode="closest")
+    ui.show(fig)
+    ui.small_note("Lower CVaR is better, so a negative ΔCVaR favours A.")
 
-    col1, col2 = st.columns(2)
-
-    # Sharpe difference forest plot
-    fig_s = go.Figure()
-    fig_s.add_trace(
-        go.Scatter(
-            x=boot["sharpe_diff"],
-            y=boot["label"],
-            mode="markers",
-            marker=dict(color="#1E3A5F", size=8),
-            error_x=dict(
-                type="data",
-                symmetric=False,
-                array=boot["sharpe_ci_hi"] - boot["sharpe_diff"],
-                arrayminus=boot["sharpe_diff"] - boot["sharpe_ci_lo"],
-                color="#1E3A5F",
-                thickness=1.6,
-            ),
-            showlegend=False,
-        )
-    )
-    fig_s.add_vline(x=0.0, line_dash="dot", line_color="#991B1B")
-    _style_fig(fig_s, height=400)
-    fig_s.update_xaxes(title_text="Delta Sharpe (A - B, 95% CI)")
-    fig_s.update_yaxes(autorange="reversed")
-    col1.plotly_chart(fig_s, use_container_width=True)
-
-    # CVaR difference forest plot
-    fig_c = go.Figure()
-    fig_c.add_trace(
-        go.Scatter(
-            x=boot["cvar_diff"] * 100.0,
-            y=boot["label"],
-            mode="markers",
-            marker=dict(color="#0F766E", size=8),
-            error_x=dict(
-                type="data",
-                symmetric=False,
-                array=(boot["cvar_ci_hi"] - boot["cvar_diff"]) * 100.0,
-                arrayminus=(boot["cvar_diff"] - boot["cvar_ci_lo"]) * 100.0,
-                color="#0F766E",
-                thickness=1.6,
-            ),
-            showlegend=False,
-        )
-    )
-    fig_c.add_vline(x=0.0, line_dash="dot", line_color="#991B1B")
-    _style_fig(fig_c, height=400)
-    fig_c.update_xaxes(title_text="Delta Daily 95% CVaR (%, A - B, 95% CI)")
-    fig_c.update_yaxes(autorange="reversed", showticklabels=False)
-    col2.plotly_chart(fig_c, use_container_width=True)
-
-    table = pd.DataFrame(
-        {
-            "Comparison": boot["comparison"],
-            "A": boot["A"],
-            "B": boot["B"],
-            "Delta Sharpe": boot["sharpe_diff"].map(lambda v: f"{v:+.3f}"),
-            "Sharpe 95% CI": [
-                f"[{lo:+.3f}, {hi:+.3f}]" for lo, hi in zip(boot["sharpe_ci_lo"], boot["sharpe_ci_hi"])
-            ],
-            "Sharpe p": boot["sharpe_p"].map(lambda v: f"{v:.3f}"),
-            "Delta CVaR": boot["cvar_diff"].map(lambda v: f"{v*100:+.2f}%"),
-            "CVaR 95% CI": [
-                f"[{lo*100:+.2f}%, {hi*100:+.2f}%]"
-                for lo, hi in zip(boot["cvar_ci_lo"], boot["cvar_ci_hi"])
-            ],
-            "CVaR p": boot["cvar_p"].map(lambda v: f"{v:.3f}"),
-        }
-    )
-    st.dataframe(table, use_container_width=True, hide_index=True)
+    rows, negs = [], []
+    for _, b in boot.iterrows():
+        rows.append([b["label"], f"{b['sharpe_diff']:+.3f}", f"[{b['sharpe_ci_lo']:+.3f}, {b['sharpe_ci_hi']:+.3f}]",
+                     f"{b['sharpe_p']:.3f}", pp(b["cvar_diff"]), f"[{pp(b['cvar_ci_lo'])}, {pp(b['cvar_ci_hi'])}]",
+                     f"{b['cvar_p']:.3f}"])
+        negs.append([b["sharpe_diff"] < 0, False, False, False, False, False])
+    ui.table(["Comparison", "Δ Sharpe", "95% interval", "p", "Δ CVaR", "95% interval", "p"],
+             rows, row_ids=[f"{a} vs {b}" for a, b in zip(boot["A"], boot["B"])], negative_cells=negs)
 
 
-def render_regimes_and_sensitivity(art: dict) -> None:
-    st.header("Regimes & Development Sensitivity")
+def page_regimes(art: dict) -> None:
+    ui.page_title("Regimes", "Two stress years inside the test window",
+                  "2020 brought the COVID crash and rebound. In 2022, rate rises pushed bonds and "
+                  "stocks down together, which removed the usual hedge that minimum variance relies on.")
+    focus = ["Contextual_Risk", "Contextual_NoRisk", "Hedge", "LinUCB_Risk", "EW", "MV", "MOM"]
+    reg = art["test_regimes"].set_index(["regime", "strategy"])
+    keys = [("Test_2020_COVID", "2020"), ("Test_2022_RateHike", "2022"), ("Test_Calm_OtherYears", "Other years")]
 
-    st.subheader("Locked Test Regime Breakdown (2019–2026)")
-    reg = art["test_regimes"]
-    focus_strats = ["EW", "MV", "Hedge", "Contextual_NoRisk", "Contextual_Risk", "LinUCB_Risk"]
-    reg_sub = reg.loc[reg["strategy"].isin(focus_strats)].copy()
+    rows, negs, classes = [], [], []
+    for name in focus:
+        row, neg = [ui.label(name)], []
+        for k, _ in keys:
+            r = reg.loc[(k, name)]
+            row += [pct(r["ann_return"], 1, signed=True), pct(r["max_drawdown"], 1), pct(r["cvar_95"])]
+            neg += [r["ann_return"] < 0, False, False]
+        rows.append(row)
+        negs.append(neg)
+        classes.append("hl" if name == "Contextual_Risk" else "hl2" if name == "Contextual_NoRisk" else "")
+    header = ["Strategy"] + [f"{lbl} {m}" for _, lbl in keys for m in ("return", "max DD", "CVaR")]
+    ui.table(header, rows, row_ids=focus, row_classes=classes, negative_cells=negs)
+    ui.small_note("Returns are annualised. 'Other years' covers 2019, 2021 and 2023–2026 (to 30 November).")
 
-    c1, c2 = st.columns(2)
-    fig_rs = go.Figure()
-    fig_rc = go.Figure()
-    for reg_name, color in [
-        ("Test_2020_COVID", "#B45309"),
-        ("Test_2022_RateHike", "#991B1B"),
-        ("Test_Calm_OtherYears", "#1E3A5F"),
-    ]:
-        sub = reg_sub.loc[reg_sub["regime"] == reg_name].set_index("strategy").reindex(focus_strats)
-        label = reg_name.replace("Test_", "").replace("_", " ")
-        fig_rs.add_trace(go.Bar(x=focus_strats, y=sub["sharpe"], name=label, marker_color=color))
-        fig_rc.add_trace(
-            go.Bar(x=focus_strats, y=sub["cvar_95"] * 100.0, name=label, marker_color=color)
-        )
+    ui.section("2022 close up")
+    ui.reading_note("Wealth rebased to 1.00 on the first trading day of 2022.")
+    series = {}
+    for name in ["Contextual_Risk", "Contextual_NoRisk", "EW", "MV"]:
+        d = get_daily(name, "test").loc["2022-01-01":"2022-12-31"]
+        series[name] = (1.0 + d["net_return"]).cumprod()
+    ui.show(wealth_chart(series, log_axis=False, height=320, shade=False))
 
-    fig_rs.update_layout(barmode="group")
-    fig_rc.update_layout(barmode="group")
-    c1.plotly_chart(_style_fig(fig_rs, height=340, y_title="Sharpe Ratio"), use_container_width=True)
-    c2.plotly_chart(_style_fig(fig_rc, height=340, y_title="Daily 95% CVaR (%)"), use_container_width=True)
 
-    st.divider()
-    st.subheader("Development Sensitivity Checks (2008–2018 Only)")
-    s_tab1, s_tab2, s_tab3 = st.tabs(["Transaction Costs", "CVaR Budget (B)", "Discount Factor (gamma)"])
+def page_sensitivity(art: dict) -> None:
+    ui.page_title("Sensitivity", "How fragile are the development results?",
+                  "All checks on this page use 2008–2018 only. They were not used to pick the frozen "
+                  "settings beyond what is recorded in the configuration count.")
+    ui.section("Trading cost")
+    ui.reading_note("Development Sharpe at four cost levels. Jumps in the CVaR-controlled model come from "
+                    "the hard switching rule: a small change in cost can flip a single entry or exit decision.")
+    sc = art["sens_costs"]
+    names = ["Contextual_Risk", "Contextual_NoRisk", "EW", "MV", "Hedge", "LinUCB_Risk"]
+    fig = go.Figure()
+    labels, vals = [], []
+    for name in sorted(names, key=lambda n: ui.color(n) != ui.GREY):
+        s = sc.loc[sc["strategy"] == name].sort_values("cost_bps")
+        accent = ui.color(name) != ui.GREY
+        fig.add_trace(go.Scatter(x=s["cost_bps"], y=s["sharpe"], mode="lines+markers", name=ui.label(name),
+                                 line=dict(color=ui.color(name), width=2.0 if accent else 1.2),
+                                 marker=dict(size=6), hovertemplate="%{y:.3f}"))
+        labels.append((ui.label(name), float(s["sharpe"].iloc[-1]), ui.color(name) if accent else ui.MUTED))
+        vals.extend(s["sharpe"].tolist())
+    ui.add_end_labels(fig, labels, 20, max(vals) - min(vals))
+    ui.style(fig, height=340, y_title="Development Sharpe", right_margin=170)
+    fig.update_xaxes(tickvals=[0, 5, 10, 20], ticksuffix=" bp")
+    fig.add_hline(y=0, line_color=ui.INK, line_width=0.8)
+    ui.show(fig)
 
-    with s_tab1:
-        sc = art["sens_costs"]
-        fig_cost = go.Figure()
-        for name in ["Contextual_Risk", "Contextual_NoRisk", "EW", "MV", "Hedge", "LinUCB_Risk"]:
-            sub = sc.loc[sc["strategy"] == name]
-            fig_cost.add_trace(
-                go.Scatter(
-                    x=sub["cost_bps"],
-                    y=sub["sharpe"],
-                    name=name,
-                    mode="lines+markers",
-                    line=dict(color=PALETTE.get(name, "#3F3F46"), width=2),
-                )
-            )
-        fig_cost.update_xaxes(title_text="One-way ETF cost (bps)", tickvals=[0, 5, 10, 20])
-        st.plotly_chart(_style_fig(fig_cost, height=340, y_title="Dev Sharpe"), use_container_width=True)
-
-    with s_tab2:
+    c1, c2 = st.columns(2, gap="large")
+    with c1:
+        ui.section("CVaR budget B")
         sb = art["sens_budget"]
-        fig_b = make_subplots(specs=[[{"secondary_y": True}]])
-        fig_b.add_trace(
-            go.Bar(
-                x=[f"{b*100:.1f}%" for b in sb["budget"]],
-                y=sb["cvar_95"] * 100.0,
-                name="Realised Dev 95% CVaR (%)",
-                marker_color="#1E3A5F",
-            ),
-            secondary_y=False,
-        )
-        fig_b.add_trace(
-            go.Scatter(
-                x=[f"{b*100:.1f}%" for b in sb["budget"]],
-                y=sb["sharpe"],
-                name="Dev Sharpe",
-                mode="lines+markers",
-                line=dict(color="#B45309", width=2.2),
-            ),
-            secondary_y=True,
-        )
-        _style_fig(fig_b, height=340)
-        fig_b.update_yaxes(title_text="Realised CVaR (%)", secondary_y=False)
-        fig_b.update_yaxes(title_text="Dev Sharpe", secondary_y=True)
-        st.plotly_chart(fig_b, use_container_width=True)
-
-    with s_tab3:
+        ui.table(["Budget", "Realised CVaR", "Sharpe", "Turnover p.a."],
+                 [[pct(r["budget"], 1), pct(r["cvar_95"]), f"{r['sharpe']:.3f}", f"{r['ann_turnover']:.2f}×"]
+                  for _, r in sb.iterrows()],
+                 row_classes=["hl" if np.isclose(r["budget"], 0.012) else "" for _, r in sb.iterrows()])
+        ui.small_note("Realised CVaR stays below every budget tried, so the budget is rarely the binding constraint.")
+    with c2:
+        ui.section("Discount factor γ")
         sg = art["sens_gamma"]
-        fig_g = make_subplots(specs=[[{"secondary_y": True}]])
-        fig_g.add_trace(
-            go.Scatter(
-                x=sg["gamma"].astype(str),
-                y=sg["sharpe"],
-                name="Dev Sharpe",
-                mode="lines+markers",
-                line=dict(color="#1E3A5F", width=2.2),
-            ),
-            secondary_y=False,
-        )
-        fig_g.add_trace(
-            go.Scatter(
-                x=sg["gamma"].astype(str),
-                y=sg["ann_turnover"],
-                name="Annualised Turnover",
-                mode="lines+markers",
-                line=dict(color="#991B1B", width=1.8, dash="dash"),
-            ),
-            secondary_y=True,
-        )
-        _style_fig(fig_g, height=340)
-        fig_g.update_xaxes(title_text="Discount factor gamma")
-        fig_g.update_yaxes(title_text="Dev Sharpe", secondary_y=False)
-        fig_g.update_yaxes(title_text="Annualised Turnover (x)", secondary_y=True)
-        st.plotly_chart(fig_g, use_container_width=True)
+        ui.table(["γ", "Sharpe", "CVaR", "Turnover p.a."],
+                 [[f"{r['gamma']:g}", f"{r['sharpe']:.3f}", pct(r["cvar_95"]), f"{r['ann_turnover']:.2f}×"]
+                  for _, r in sg.iterrows()],
+                 row_classes=["hl" if np.isclose(r["gamma"], 0.999) else "" for _, r in sg.iterrows()])
+        ui.small_note("Faster forgetting (smaller γ) mostly adds turnover. γ = 0.999 and γ = 1 give identical results here.")
 
-    st.divider()
-    st.subheader("Interactive Sensitivity Sandbox (Development 2008–2018 Only)")
-    st.caption(
-        "Re-runs are hard-locked in code to end_date <= 2018-12-31. "
-        "Locked test results (2019–2026) cannot be re-run or snooped from this panel."
-    )
 
+def page_sandbox(art: dict) -> None:
     cfg = art["frozen_config"]
+    ui.page_title("Development sandbox", "Try other settings on 2008–2018",
+                  "This page runs new backtests, so it is locked to the development period. The code "
+                  "refuses any end date after 2018-12-31; the test window cannot be reached from here.")
     with st.form("dev_sandbox"):
-        r1c1, r1c2, r1c3, r1c4 = st.columns(4)
-        gamma = r1c1.slider("Discount gamma", 0.950, 1.000, float(cfg["gamma"]), step=0.001, format="%.3f")
-        mu = r1c2.select_slider("Ridge penalty mu", options=[1.0, 5.0, 10.0, 50.0, 100.0, 250.0], value=float(cfg["mu"]))
-        kappa = r1c3.slider("Turnover penalty kappa", 0.0, 4.0, float(cfg["kappa"]), step=0.25)
-        cost_bps = r1c4.slider("ETF cost (bps)", 0.0, 25.0, 5.0, step=1.0)
+        c1, c2, c3, c4 = st.columns(4)
+        gamma = c1.slider("Discount γ", 0.950, 1.000, float(cfg["gamma"]), step=0.001, format="%.3f")
+        mu = c2.select_slider("Ridge penalty μ", options=[1.0, 5.0, 10.0, 50.0, 100.0, 250.0], value=float(cfg["mu"]))
+        kappa = c3.slider("Turnover penalty κ", 0.0, 4.0, float(cfg["kappa"]), step=0.25)
+        cost_bps = c4.slider("Cost per unit traded (bp)", 0.0, 25.0, 5.0, step=1.0)
+        d1, d2, d3, d4, d5 = st.columns(5)
+        use_risk = d1.checkbox("CVaR control", value=True)
+        budget_pct = d2.slider("Budget B (%)", 0.5, 2.5, float(cfg["budget"] * 100.0), step=0.1)
+        beta_c = d3.slider("β_C", 0.005, 0.100, float(cfg["beta_c"]), step=0.005, format="%.3f")
+        beta_eta = d4.slider("β_η", 0.001, 0.010, float(cfg["beta_eta"]), step=0.001, format="%.3f")
+        rho = d5.slider("ρ", 0.0, 100.0, float(cfg["rho"]), step=5.0)
+        submitted = st.form_submit_button("Run on 2008–2018")
 
-        r2c1, r2c2, r2c3, r2c4, r2c5 = st.columns(5)
-        use_risk = r2c1.checkbox("Enable SA CVaR control", value=True)
-        budget_pct = r2c2.slider("CVaR budget B (%)", 0.5, 2.5, float(cfg["budget"] * 100.0), step=0.1)
-        beta_c = r2c3.slider("Step size beta_C", 0.005, 0.100, float(cfg["beta_c"]), step=0.005, format="%.3f")
-        beta_eta = r2c4.slider("Step size beta_eta", 0.001, 0.010, float(cfg["beta_eta"]), step=0.001, format="%.3f")
-        rho = r2c5.slider("Multiplier step rho", 0.0, 100.0, float(cfg["rho"]), step=5.0)
+    if not submitted:
+        ui.small_note("With the defaults unchanged, the run reproduces the frozen development result exactly "
+                      "(this is checked by a unit test).")
+        return
 
-        submitted = st.form_submit_button("Run 2008–2018 Dev Backtest")
+    returns, action_engine, context_engine = get_dev_engines()
+    daily, m = run_dev_only_experiment(
+        gamma=gamma, mu=mu, kappa=kappa, budget=budget_pct / 100.0, beta_c=beta_c, beta_eta=beta_eta,
+        rho=rho, lambda_max=float(cfg["lambda_max"]), cost_bps=cost_bps, use_risk_control=use_risk,
+        end_date=DEV_END, action_engine=action_engine, context_engine=context_engine, returns=returns,
+    )
+    ref = art["dev_metrics"].set_index("strategy").loc["Contextual_Risk"]
+    ui.key_figures([
+        ("Sharpe", f"{m['sharpe']:.3f}", f"frozen: {ref['sharpe']:.3f}"),
+        ("95% CVaR (daily)", pct(m["cvar_95"]), f"frozen: {pct(ref['cvar_95'])}"),
+        ("Max drawdown", pct(m["max_drawdown"]), f"frozen: {pct(ref['max_drawdown'])}"),
+        ("Turnover p.a.", f"{m['ann_turnover']:.2f}×", f"frozen: {ref['ann_turnover']:.2f}×"),
+    ])
+    series = {
+        "Contextual_Risk": get_daily("Contextual_Risk", "dev")["wealth_rebased"],
+        "EW": get_daily("EW", "dev")["wealth_rebased"],
+    }
+    fig = wealth_chart(series, log_axis=False, height=340, shade=False)
+    fig.add_trace(go.Scatter(x=daily.index, y=daily["wealth_rebased"], mode="lines", name="This run",
+                             line=dict(color=ui.OCHRE, width=2.2), hovertemplate="%{y:.3f}"))
+    fig.add_annotation(x=daily.index[-1], y=float(daily["wealth_rebased"].iloc[-1]), text="This run",
+                       xanchor="left", xshift=6, yshift=-14, showarrow=False, font=dict(size=11, color=ui.OCHRE))
+    ui.show(fig)
+    ui.small_note("Remember that every extra setting you try here is another look at the development data. "
+                  "Settings chosen this way would need a fresh, untouched test period to be judged fairly.")
 
-    if submitted:
-        returns, action_engine, context_engine = _get_dev_engines()
-        custom_daily, custom_m = run_dev_only_experiment(
-            gamma=gamma,
-            mu=mu,
-            kappa=kappa,
-            budget=budget_pct / 100.0,
-            beta_c=beta_c,
-            beta_eta=beta_eta,
-            rho=rho,
-            lambda_max=float(cfg["lambda_max"]),
-            cost_bps=cost_bps,
-            use_risk_control=use_risk,
-            end_date=DEV_END,
-            action_engine=action_engine,
-            context_engine=context_engine,
-            returns=returns,
-        )
-        frozen_dev = art["dev_metrics"].set_index("strategy").loc["Contextual_Risk"]
 
-        k1, k2, k3, k4, k5 = st.columns(5)
-        k1.metric("Dev Sharpe", f"{custom_m['sharpe']:.3f}", f"{custom_m['sharpe'] - frozen_dev['sharpe']:+.3f} vs frozen")
-        k2.metric("Dev 95% CVaR", f"{custom_m['cvar_95']*100:.2f}%", f"{(custom_m['cvar_95'] - frozen_dev['cvar_95'])*100:+.2f}%")
-        k3.metric("Dev Max DD", f"{custom_m['max_drawdown']*100:.2f}%")
-        k4.metric("Ann. Turnover", f"{custom_m['ann_turnover']:.2f}x")
-        exc_str = "—" if np.isnan(custom_m["exceedance_rate"]) else f"{custom_m['exceedance_rate']*100:.2f}%"
-        k5.metric("Exceedance", exc_str)
-
-        ref_risk = _get_daily("Contextual_Risk", "dev")
-        ref_ew = _get_daily("EW", "dev")
-        fig_sb = go.Figure()
-        fig_sb.add_trace(
-            go.Scatter(
-                x=custom_daily.index,
-                y=custom_daily["wealth_rebased"],
-                name="Custom Dev Run",
-                line=dict(color="#B45309", width=2.4),
-            )
-        )
-        fig_sb.add_trace(
-            go.Scatter(
-                x=ref_risk.index,
-                y=ref_risk["wealth_rebased"],
-                name="Frozen Contextual_Risk (Dev)",
-                line=dict(color="#1E3A5F", width=1.6, dash="dash"),
-            )
-        )
-        fig_sb.add_trace(
-            go.Scatter(
-                x=ref_ew.index,
-                y=ref_ew["wealth_rebased"],
-                name="EW (Dev)",
-                line=dict(color="#18181B", width=1.2, dash="dot"),
-            )
-        )
-        st.plotly_chart(_style_fig(fig_sb, height=340, y_title="Dev Wealth (start = 1.00)"), use_container_width=True)
+PAGES = {
+    "Summary": page_summary,
+    "Performance": page_performance,
+    "Risk control": page_risk,
+    "Decisions": page_decisions,
+    "Hypothesis tests": page_tests,
+    "Regimes": page_regimes,
+    "Sensitivity": page_sensitivity,
+    "Development sandbox": page_sandbox,
+}
 
 
 def main() -> None:
-    st.set_page_config(
-        page_title="RAOPA — Research Dashboard",
-        layout="wide",
-        initial_sidebar_state="expanded",
-    )
+    st.set_page_config(page_title="Risk-aware online allocation", layout="wide", initial_sidebar_state="expanded")
+    ui.inject_css()
+    art = get_artifacts()
 
-    st.markdown(
-        """
-        <style>
-        .block-container { padding-top: 2rem; padding-bottom: 2rem; max-width: 1200px; }
-        h1, h2, h3 { letter-spacing: -0.02em; font-weight: 600; }
-        [data-testid="stMetricValue"] { font-variant-numeric: tabular-nums; font-size: 1.55rem; }
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
+    with st.sidebar:
+        st.markdown('<div class="brand">Risk-aware online portfolio allocation</div>'
+                    '<div class="brand-sub">Contextual online learning with stochastic-approximation '
+                    'CVaR control · v1.1</div>', unsafe_allow_html=True)
+        page = st.radio("Section", list(PAGES), label_visibility="collapsed")
+        retrieved = art["snapshot_meta"]["retrieved_at_utc"][:10]
+        st.markdown(f'<div class="side-foot" style="margin-top:2rem">Frozen results. The test window '
+                    f'was run once and is read from disk.<br><br>Data snapshot <code>{retrieved}</code><br>'
+                    f'Cost <code>5 bp</code> per unit of ETF traded</div>', unsafe_allow_html=True)
 
-    art = _get_artifacts()
-
-    st.sidebar.title("RAOPA v1.1")
-    st.sidebar.caption("Risk-Aware Online Portfolio Allocation")
-    page = st.sidebar.radio(
-        "Section",
-        [
-            "Overview",
-            "Performance",
-            "Risk Control",
-            "Decisions & Context",
-            "Hypothesis Tests",
-            "Regimes & Sensitivity",
-        ],
-    )
-    st.sidebar.divider()
-    st.sidebar.caption(
-        "Read-only view of frozen v1 results. Test period (2019–2026) was run once and is locked."
-    )
-
-    if page == "Overview":
-        render_overview(art)
-    elif page == "Performance":
-        render_performance(art)
-    elif page == "Risk Control":
-        render_risk_control(art)
-    elif page == "Decisions & Context":
-        render_decisions(art)
-    elif page == "Hypothesis Tests":
-        render_hypothesis_tests(art)
-    elif page == "Regimes & Sensitivity":
-        render_regimes_and_sensitivity(art)
+    PAGES[page](art)
 
 
-if __name__ == "__main__":
-    main()
+main()
