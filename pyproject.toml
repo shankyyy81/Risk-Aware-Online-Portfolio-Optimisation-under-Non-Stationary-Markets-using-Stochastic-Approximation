@@ -18,6 +18,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest"]
+app = ["streamlit", "plotly", "pyarrow"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -1,0 +1,16 @@
+{
+  "hedge_eta": 5.0,
+  "gamma": 0.999,
+  "mu": 100.0,
+  "kappa": 2.0,
+  "budget": 0.012,
+  "beta_c": 0.05,
+  "beta_eta": 0.003,
+  "rho": 50.0,
+  "lambda_max": 2.0,
+  "ucb_alpha": 0.005,
+  "eta_init_warmup_ew": 0.011179182355013006,
+  "c_init_warmup_ew": 0.014147917277523969,
+  "n_configs_tried": 112,
+  "risk_selection_note": "54/54 configs met dev CVaR <= 1.05*B"
+}
