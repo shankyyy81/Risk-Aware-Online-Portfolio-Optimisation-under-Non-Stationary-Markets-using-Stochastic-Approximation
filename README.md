@@ -14,17 +14,27 @@ A reproducible Python research package investigating contextual online learning 
   - `learner.py` — Full-information `DiscountedRidgeLearner`, `BanditDiscountedRidgeLearner` / Discounted LinUCB, and `ContextualAllocatorStrategy`.
   - `risk.py` — Exact finite-sample Rockafellar–Uryasev empirical CVaR and `OnlineCVaRController`.
   - `evaluation.py` — Performance metrics and paired circular block bootstrap CIs.
+  - `dashboard_data.py` — Read-only artifact loaders and dev-only re-run guard (`<= 2018-12-31`).
+- `app/dashboard.py` — Read-only Streamlit research dashboard (v1.1) with a dev-only interactive sensitivity sandbox.
 - `data/snapshot/` — Frozen Yahoo Finance + FRED dataset with SHA-256 checksums (`metadata.json`).
+- `results/` — Frozen summary metrics, bootstrap CIs, regime tables, and daily Parquet logs (`results/daily/`).
 - `scripts/fetch_data.py` — Fetches and freezes the data snapshot.
 - `scripts/run_experiments.py` — Runs dev tuning (`2008–2018`), dev sensitivity checks, and the one-time locked test evaluation (`2019–2026`).
-- `tests/` — 25 unit tests covering weight constraints, drift, costs, CVaR, update equations, bootstrap, and strict no-look-ahead.
+- `scripts/export_daily.py` — Exports frozen daily Parquet logs and verifies exact parity with summary CSVs.
+- `tests/` — Unit tests covering weight constraints, drift, costs, CVaR, update equations, bootstrap, no-look-ahead, export parity, and dashboard smoke tests.
 - `report/report.md` — Full research report with verified results, bootstrap CIs, regime analysis, and limitations.
 
 ## Quickstart
 
 ```bash
 python3 -m venv --system-site-packages .venv
-.venv/bin/pip install -e ".[dev]"
+.venv/bin/pip install -e ".[dev,app]"
 .venv/bin/pytest -v
+
+# Launch the interactive research dashboard (reads frozen v1 artifacts)
+.venv/bin/streamlit run app/dashboard.py
+
+# Optional: reproduce full dev tuning + locked test from the frozen snapshot
 .venv/bin/python scripts/run_experiments.py
+.venv/bin/python scripts/export_daily.py
 ```

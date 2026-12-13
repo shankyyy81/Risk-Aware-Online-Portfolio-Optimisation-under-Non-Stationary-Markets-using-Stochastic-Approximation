@@ -59,3 +59,26 @@ def test_dev_only_experiment_rejects_test_period_dates():
 
     with pytest.raises(ValueError, match="prevent test-set snooping"):
         run_dev_only_experiment(end_date="2026-11-30")
+
+
+def test_dev_only_experiment_reproduces_frozen_dev_metrics():
+    art = load_frozen_artifacts()
+    cfg = art["frozen_config"]
+    expected = art["dev_metrics"].set_index("strategy").loc["Contextual_Risk"]
+
+    daily, metrics = run_dev_only_experiment(
+        gamma=cfg["gamma"],
+        mu=cfg["mu"],
+        kappa=cfg["kappa"],
+        budget=cfg["budget"],
+        beta_c=cfg["beta_c"],
+        beta_eta=cfg["beta_eta"],
+        rho=cfg["rho"],
+        lambda_max=cfg["lambda_max"],
+        cost_bps=5.0,
+        use_risk_control=True,
+        end_date=DEV_END,
+    )
+    assert daily.index.max() <= np.datetime64(DEV_END)
+    assert np.isclose(metrics["sharpe"], expected["sharpe"], rtol=1e-10, atol=1e-12)
+    assert np.isclose(metrics["cvar_95"], expected["cvar_95"], rtol=1e-10, atol=1e-12)

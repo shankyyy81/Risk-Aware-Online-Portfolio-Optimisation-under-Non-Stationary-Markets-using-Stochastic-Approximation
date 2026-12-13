@@ -12,14 +12,18 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 
-from raopa.actions import ACTION_NAMES
+from raopa.actions import ACTION_NAMES, ActionEngine
+from raopa.config import DEV_END, DEV_START, WARMUP_END, WARMUP_START
 from raopa.dashboard_data import (
     STRATEGY_ORDER,
     compute_action_shares,
     load_context_features,
     load_daily_strategy,
     load_frozen_artifacts,
+    run_dev_only_experiment,
 )
+from raopa.data import load_snapshot
+from raopa.features import ContextEngine
 
 # Restrained editorial color palette (colorblind-considerate, zero neon)
 PALETTE = {
@@ -94,6 +98,22 @@ def _get_daily(strategy: str, split: str) -> pd.DataFrame:
 @st.cache_data(show_spinner=False)
 def _get_context(split: str) -> pd.DataFrame:
     return load_context_features(split=split)
+
+
+@st.cache_resource(show_spinner="Precomputing causal dev actions (2008–2018)...")
+def _get_dev_engines():
+    prices, returns, _ = load_snapshot(verify_hash=True)
+    action_engine = ActionEngine(returns, cache=True)
+    context_engine = ContextEngine(
+        returns, prices=prices, warmup_start=WARMUP_START, warmup_end=WARMUP_END
+    )
+    dev_pos = np.flatnonzero(
+        (returns.index >= pd.Timestamp(DEV_START)) & (returns.index <= pd.Timestamp(DEV_END))
+    )
+    for pos in dev_pos:
+        action_engine.get_action_weights(int(pos))
+        context_engine.get_context(int(pos))
+    return returns, action_engine, context_engine
 
 
 def _format_metrics_table(df: pd.DataFrame) -> pd.DataFrame:
@@ -633,6 +653,87 @@ def render_regimes_and_sensitivity(art: dict) -> None:
         fig_g.update_yaxes(title_text="Dev Sharpe", secondary_y=False)
         fig_g.update_yaxes(title_text="Annualised Turnover (x)", secondary_y=True)
         st.plotly_chart(fig_g, use_container_width=True)
+
+    st.divider()
+    st.subheader("Interactive Sensitivity Sandbox (Development 2008–2018 Only)")
+    st.caption(
+        "Re-runs are hard-locked in code to end_date <= 2018-12-31. "
+        "Locked test results (2019–2026) cannot be re-run or snooped from this panel."
+    )
+
+    cfg = art["frozen_config"]
+    with st.form("dev_sandbox"):
+        r1c1, r1c2, r1c3, r1c4 = st.columns(4)
+        gamma = r1c1.slider("Discount gamma", 0.950, 1.000, float(cfg["gamma"]), step=0.001, format="%.3f")
+        mu = r1c2.select_slider("Ridge penalty mu", options=[1.0, 5.0, 10.0, 50.0, 100.0, 250.0], value=float(cfg["mu"]))
+        kappa = r1c3.slider("Turnover penalty kappa", 0.0, 4.0, float(cfg["kappa"]), step=0.25)
+        cost_bps = r1c4.slider("ETF cost (bps)", 0.0, 25.0, 5.0, step=1.0)
+
+        r2c1, r2c2, r2c3, r2c4, r2c5 = st.columns(5)
+        use_risk = r2c1.checkbox("Enable SA CVaR control", value=True)
+        budget_pct = r2c2.slider("CVaR budget B (%)", 0.5, 2.5, float(cfg["budget"] * 100.0), step=0.1)
+        beta_c = r2c3.slider("Step size beta_C", 0.005, 0.100, float(cfg["beta_c"]), step=0.005, format="%.3f")
+        beta_eta = r2c4.slider("Step size beta_eta", 0.001, 0.010, float(cfg["beta_eta"]), step=0.001, format="%.3f")
+        rho = r2c5.slider("Multiplier step rho", 0.0, 100.0, float(cfg["rho"]), step=5.0)
+
+        submitted = st.form_submit_button("Run 2008–2018 Dev Backtest")
+
+    if submitted:
+        returns, action_engine, context_engine = _get_dev_engines()
+        custom_daily, custom_m = run_dev_only_experiment(
+            gamma=gamma,
+            mu=mu,
+            kappa=kappa,
+            budget=budget_pct / 100.0,
+            beta_c=beta_c,
+            beta_eta=beta_eta,
+            rho=rho,
+            lambda_max=float(cfg["lambda_max"]),
+            cost_bps=cost_bps,
+            use_risk_control=use_risk,
+            end_date=DEV_END,
+            action_engine=action_engine,
+            context_engine=context_engine,
+            returns=returns,
+        )
+        frozen_dev = art["dev_metrics"].set_index("strategy").loc["Contextual_Risk"]
+
+        k1, k2, k3, k4, k5 = st.columns(5)
+        k1.metric("Dev Sharpe", f"{custom_m['sharpe']:.3f}", f"{custom_m['sharpe'] - frozen_dev['sharpe']:+.3f} vs frozen")
+        k2.metric("Dev 95% CVaR", f"{custom_m['cvar_95']*100:.2f}%", f"{(custom_m['cvar_95'] - frozen_dev['cvar_95'])*100:+.2f}%")
+        k3.metric("Dev Max DD", f"{custom_m['max_drawdown']*100:.2f}%")
+        k4.metric("Ann. Turnover", f"{custom_m['ann_turnover']:.2f}x")
+        exc_str = "—" if np.isnan(custom_m["exceedance_rate"]) else f"{custom_m['exceedance_rate']*100:.2f}%"
+        k5.metric("Exceedance", exc_str)
+
+        ref_risk = _get_daily("Contextual_Risk", "dev")
+        ref_ew = _get_daily("EW", "dev")
+        fig_sb = go.Figure()
+        fig_sb.add_trace(
+            go.Scatter(
+                x=custom_daily.index,
+                y=custom_daily["wealth_rebased"],
+                name="Custom Dev Run",
+                line=dict(color="#B45309", width=2.4),
+            )
+        )
+        fig_sb.add_trace(
+            go.Scatter(
+                x=ref_risk.index,
+                y=ref_risk["wealth_rebased"],
+                name="Frozen Contextual_Risk (Dev)",
+                line=dict(color="#1E3A5F", width=1.6, dash="dash"),
+            )
+        )
+        fig_sb.add_trace(
+            go.Scatter(
+                x=ref_ew.index,
+                y=ref_ew["wealth_rebased"],
+                name="EW (Dev)",
+                line=dict(color="#18181B", width=1.2, dash="dot"),
+            )
+        )
+        st.plotly_chart(_style_fig(fig_sb, height=340, y_title="Dev Wealth (start = 1.00)"), use_container_width=True)
 
 
 def main() -> None:
