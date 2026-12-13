@@ -1,0 +1,29 @@
+{
+  "retrieved_at_utc": "2026-12-13T08:43:41.714496+00:00",
+  "etf_tickers": [
+    "SPY",
+    "QQQ",
+    "IWM",
+    "TLT",
+    "GLD",
+    "EFA",
+    "EEM",
+    "IEF",
+    "LQD",
+    "VNQ"
+  ],
+  "fred_series": "DGS3MO",
+  "requested_start": "2004-11-18",
+  "requested_end": "2026-11-30",
+  "actual_price_start": "2004-11-18",
+  "actual_price_end": "2026-11-30",
+  "actual_return_start": "2004-11-19",
+  "actual_return_end": "2026-11-30",
+  "n_price_days": 5542,
+  "n_return_days": 5541,
+  "sha256": {
+    "prices.csv": "5920c87330476d43bcd13967010fc0dea46557bd3dc1ae109a93895658648f29",
+    "tbill.csv": "cdc560a453468cbef208ef1a4e25c072e2c9c189d1a4f6001dd3c42a443dafc0"
+  },
+  "survivorship_note": "Choosing 10 liquid ETFs known to survive today introduces selection and survivorship bias. Results must be interpreted accordingly."
+}
